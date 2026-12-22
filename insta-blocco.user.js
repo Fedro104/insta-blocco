@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      1.6
+// @version      1.7
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -453,14 +453,18 @@
   }
 
   // ---- Transizioni ----
-  let copia = null; // fotogramma della storia che esce, preso al tocco
+  const mediaDi = (el) => [...el.querySelectorAll('video, img')].find((m) => m.offsetHeight > innerHeight * 0.4 && m.offsetWidth > innerWidth * 0.5) || null;
+  const sorgente = (m) => (m ? m.currentSrc || m.src || m.poster || '' : '');
+  const caricato = (m) => (m.tagName === 'VIDEO' ? m.readyState >= 2 : m.complete && m.naturalWidth > 0);
 
+  let copia = null; // storia che esce, fotografata al tocco
+  let scena = null; // cubo in corso
+
+  // copia ferma della storia visibile, gia a tutta larghezza
   function fotografa() {
-    const el = radice();
-    if (!el) return null;
-    const b = el.getBoundingClientRect();
-    const c = el.cloneNode(true);
-    const veri = el.querySelectorAll('video'), finti = c.querySelectorAll('video');
+    if (!scheda || !scheda.isConnected) return null;
+    const c = scheda.cloneNode(true);
+    const veri = scheda.querySelectorAll('video'), finti = c.querySelectorAll('video');
     veri.forEach((v, i) => {
       const t = document.createElement('canvas');
       t.width = v.videoWidth || 1;
@@ -470,12 +474,88 @@
       t.style.cssText = finti[i].style.cssText + ';object-fit:cover;width:100%;height:100%';
       finti[i].replaceWith(t);
     });
-    const guscio = crea('div', '', `position:fixed;left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px;overflow:hidden;z-index:2147483000;pointer-events:none;background:#000`);
-    guscio.className = 'ib-copia';
-    c.style.width = '100%';
-    c.style.height = '100%';
-    guscio.append(c);
-    return { guscio, quando: Date.now() };
+    const stili = { position: 'absolute', left: '0', top: '0', margin: '0', width: scheda.offsetWidth + 'px', height: scheda.offsetHeight + 'px',
+      transform: `scale(${innerWidth / scheda.offsetWidth})`, 'transform-origin': 'top left' };
+    Object.keys(stili).forEach((k) => c.style.setProperty(k, stili[k], 'important'));
+    return { nodo: c, src: sorgente(mediaDi(scheda)), quando: Date.now() };
+  }
+
+  // Cubo su un palco separato: copre la pagina, cosi non si vedono ne lo scorrimento
+  // di Instagram ne lo schermo nero mentre carica la storia nuova.
+  function cubo(utente, verso) {
+    const prima = copia && Date.now() - copia.quando < 1500 ? copia : fotografa();
+    copia = null;
+    if (scena) scena.chiudi();
+    if (!prima) return;
+
+    const L = innerWidth, A = innerHeight;
+    const palco = crea('div', '', `position:fixed;left:0;top:0;width:${L}px;height:${A}px;overflow:hidden;background:#000;z-index:2147483000;pointer-events:none;perspective:${L * 3}px`);
+    palco.className = 'ib-copia';
+    const giro = crea('div', '', `position:absolute;inset:0;transform-style:preserve-3d;-webkit-transform-style:preserve-3d;transform:translateZ(${-L / 2}px)`);
+    const faccia = (gradi) => {
+      const f = crea('div', '', `position:absolute;inset:0;overflow:hidden;background:#000;-webkit-backface-visibility:hidden;backface-visibility:hidden;transform:rotateY(${gradi}deg) translateZ(${L / 2}px)`);
+      const ombra = crea('div', '', 'position:absolute;inset:0;background:#000;opacity:0;z-index:2147483000');
+      f.append(ombra);
+      giro.append(f);
+      return { f, ombra };
+    };
+    const esce = faccia(0), entra = faccia(verso * 90);
+    esce.f.prepend(prima.nodo);
+    const attesa = crea('div', '', 'position:absolute;inset:0;background:linear-gradient(#3a3d44,#17191d)');
+    entra.f.prepend(attesa);
+    palco.append(giro);
+    document.body.append(palco);
+
+    const opz = { duration: 420, easing: 'cubic-bezier(0.35, 0.15, 0.2, 1)', fill: 'forwards' };
+    const via = giro.animate([
+      { transform: `translateZ(${-L / 2}px) rotateY(0deg)` },
+      { transform: `translateZ(${-L / 2}px) rotateY(${-verso * 90}deg)` }
+    ], opz);
+    esce.ombra.animate([{ opacity: 0 }, { opacity: 0.6 }], opz);
+    entra.ombra.animate([{ opacity: 0.6 }, { opacity: 0 }], opz);
+
+    const io = { chiuso: false };
+    io.chiudi = () => { io.chiuso = true; palco.remove(); if (scena === io) scena = null; };
+    scena = io;
+    const inizio = performance.now();
+    let girato = false, avatar = false, foto = false;
+    via.onfinish = () => { girato = true; };
+
+    const passo = () => {
+      if (io.chiuso) return;
+      const t = performance.now() - inizio;
+      if (utenteStoria(location.pathname) !== utente || t > 2500) { io.chiudi(); return; }
+      // finche la foto non c'e: immagine del profilo sfocata
+      if (!avatar) {
+        const a = [...document.querySelectorAll('img')].find((m) => !m.closest('.ib-copia') && m.offsetWidth < 90 && caricato(m) &&
+          ((m.alt || '').includes(utente) || m.closest(`a[href="/${utente}/"]`)));
+        if (a) {
+          avatar = true;
+          const g = crea('img', '', 'position:absolute;left:-15%;top:-15%;width:130%;height:130%;object-fit:cover;filter:blur(36px) brightness(.65)');
+          g.src = sorgente(a);
+          attesa.append(g);
+        }
+      }
+      const nuova = scheda && scheda.isConnected ? mediaDi(scheda) : null;
+      const pronta = nuova && sorgente(nuova) !== prima.src && caricato(nuova) && centrata(scheda);
+      if (pronta && !foto) {
+        foto = true;
+        const n = fotografa();
+        if (n) {
+          entra.ombra.before(n.nodo);
+          n.nodo.animate([{ opacity: 0 }, { opacity: 1 }], { duration: girato ? 160 : 90 });
+        }
+        io.dal = t;
+      }
+      if (girato && foto && t - io.dal > 180) {
+        const fine = palco.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 90, fill: 'forwards' });
+        fine.onfinish = io.chiudi;
+        setTimeout(io.chiudi, 250);
+        return;
+      }
+      requestAnimationFrame(passo);
+    };
+    requestAnimationFrame(passo);
   }
 
   let pagina = location.pathname;
@@ -486,6 +566,7 @@
     const x = e.changedTouches[0].clientX, dx = x - x0;
     indietro = Math.abs(dx) > 40 ? dx > 0 : x < innerWidth / 3;
     copia = utenteStoria(location.pathname) ? fotografa() : null;
+    setTimeout(() => { indietro = false; }, 1500);
   }, { capture: true, passive: true });
 
   function radice() {
@@ -504,22 +585,8 @@
     const s0 = utenteStoria(da), s1 = utenteStoria(a);
     let inizio, durata = 260;
     if (s0 && s1) {
-      if (s0 === s1) return; // stessa persona: cambio immediato, come nell'app
-      const v = indietro ? -1 : 1;
-      inizio = { transform: `perspective(900px) translateX(${v * 100}%) rotateY(${v * 90}deg)`, transformOrigin: v > 0 ? 'left center' : 'right center', filter: 'brightness(0.4)' };
-      durata = 380;
-      if (copia && Date.now() - copia.quando < 1200) {
-        const g = copia.guscio;
-        g.style.transformOrigin = v > 0 ? 'right center' : 'left center';
-        document.body.append(g);
-        const via = g.animate([
-          { transform: 'perspective(900px) translateX(0) rotateY(0deg)', filter: 'brightness(1)' },
-          { transform: `perspective(900px) translateX(${-v * 100}%) rotateY(${-v * 90}deg)`, filter: 'brightness(0.4)' }
-        ], { duration: durata, easing: 'cubic-bezier(0.3, 0.7, 0.3, 1)', fill: 'forwards' });
-        via.onfinish = via.oncancel = () => g.remove();
-        setTimeout(() => g.remove(), durata + 300);
-      }
-      copia = null;
+      if (s0 !== s1) cubo(s1, indietro ? -1 : 1); // stessa persona: cambio immediato, come nell'app
+      return;
     } else if (s1) {
       inizio = { transform: 'scale(0.85)', opacity: 0 };
     } else if (/^\/direct\/t\//.test(a) && !/^\/direct\/t\//.test(da)) {
@@ -530,11 +597,7 @@
     }
     const el = radice();
     if (!el) return;
-    const cubo = !!inizio.transformOrigin;
-    const fine = { transform: cubo ? 'perspective(900px) translateX(0) rotateY(0deg)' : 'none', opacity: 1 };
-    if (cubo) fine.filter = 'brightness(1)';
-    if (inizio.transformOrigin) fine.transformOrigin = inizio.transformOrigin;
-    el.animate([Object.assign({ transform: 'none', opacity: 1 }, inizio), fine], { duration: durata, easing: cubo ? 'cubic-bezier(0.3, 0.7, 0.3, 1)' : 'cubic-bezier(0.22, 0.8, 0.3, 1)' });
+    el.animate([Object.assign({ transform: 'none', opacity: 1 }, inizio), { transform: 'none', opacity: 1 }], { duration: durata, easing: 'cubic-bezier(0.22, 0.8, 0.3, 1)' });
   }
 
   // ---- Storie a tutta larghezza: la barra "Invia messaggio" va sopra la foto ----
@@ -570,12 +633,18 @@
     return null;
   }
 
+  // Instagram tiene per un attimo sia la storia vecchia sia la nuova: conta quella al centro
+  function centrata(el) {
+    const b = el.getBoundingClientRect();
+    return Math.abs(b.left + b.width / 2 - innerWidth / 2) < innerWidth * 0.12;
+  }
+
   function allargaStoria() {
     if (!utenteStoria(location.pathname) || innerWidth > innerHeight) { if (scheda) annullaStoria(); return; }
     const ora = location.pathname + innerWidth + 'x' + innerHeight;
     if (ora !== misura) { misura = ora; prove = 0; }
     if (scheda) {
-      const vivo = scheda.isConnected && scheda.style.transform && (!barra || (barra.isConnected && barra.style.transform));
+      const vivo = scheda.isConnected && scheda.style.transform && centrata(scheda) && (!barra || (barra.isConnected && barra.style.transform));
       const riprova = !barra && prove < 6 && Date.now() - ultimaProva > 500;
       if (vivo && !riprova) return;
       annullaStoria();
@@ -672,12 +741,12 @@
 
   new MutationObserver(() => {
     togliMeta();
-    allargaStoria();
     if (location.pathname !== pagina) {
       const da = pagina;
       pagina = location.pathname;
       transizione(da, pagina);
     }
+    allargaStoria();
   }).observe(document, { childList: true, subtree: true });
 
   togliMeta();
