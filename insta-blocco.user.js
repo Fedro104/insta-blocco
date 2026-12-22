@@ -1,0 +1,690 @@
+// ==UserScript==
+// @name         Insta blocco
+// @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
+// @version      1.6
+// @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
+// @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
+// @match        https://www.instagram.com/*
+// @run-at       document-start
+// @noframes
+// @grant        GM.xmlHttpRequest
+// @grant        GM.getValue
+// @grant        GM.setValue
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ---- IMPOSTAZIONI ----
+  const SCROLL_MAX = 10;    // scroll prima del problema
+  // ----------------------
+
+  const CONTATORE = 'ib_scroll';
+  let urlStato = '';        // salvato dal pannello in Instagram
+  let verificato = false;   // true dopo la prima risposta valida di Google
+  let pronto = false;
+  let libero = false;
+  let mancano = ['Controllo i task...'];
+  let ultimaRisposta = 0;
+  let reelPermesso = null;
+  let ultimoPost = null;
+  let maxSchermate = 0;
+  let percorsoPrec = '';
+  let soluzione = null;
+
+  // ---- Stato da Google ----
+  function chiediStato() {
+    if (!urlStato || document.hidden) return;
+    const errore = () => {
+      if (!verificato || Date.now() - ultimaRisposta > 5 * 60000) {
+        libero = false;
+        mancano = [verificato ? 'Google non risponde' : 'Google non risponde: controlla indirizzo e permesso'];
+      }
+    };
+    GM.xmlHttpRequest({
+      method: 'GET',
+      url: urlStato,
+      timeout: 20000,
+      onload: (r) => {
+        try {
+          const d = JSON.parse(r.responseText);
+          if (typeof d.libero !== 'boolean') return errore();
+          libero = d.libero;
+          mancano = d.mancano || [];
+          ultimaRisposta = Date.now();
+          if (!verificato) { verificato = true; GM.setValue('verificato', true); }
+          aggiorna();
+        } catch (e) { errore(); }
+      },
+      onerror: errore,
+      ontimeout: errore
+    });
+  }
+
+  function usaProva(modo) {
+    libero = modo === 'libero';
+    mancano = ['Prova'];
+    GM.setValue('prova', modo);
+  }
+
+  async function avvia() {
+    urlStato = await GM.getValue('url', '');
+    verificato = await GM.getValue('verificato', false);
+    if (!urlStato) usaProva(await GM.getValue('prova', 'occupato'));
+    pronto = true;
+    chiediStato();
+  }
+
+  // ---- Pannello: sparisce per sempre quando Google risponde la prima volta ----
+  function pannello(mostra) {
+    let p = document.getElementById('ib-pannello');
+    if (!mostra) { if (p) p.remove(); return; }
+    if (p) return;
+    const b = 'font-size:15px;padding:10px 12px;border:0;border-radius:10px;color:#fff;background:';
+    p = crea('form', '', 'position:fixed;left:12px;right:12px;bottom:70px;z-index:2147483646;background:#222;padding:12px;border-radius:14px;display:flex;flex-wrap:wrap;gap:8px;font:15px -apple-system,sans-serif');
+    p.id = 'ib-pannello';
+    const campo = crea('input', '', 'flex:1 1 100%;font-size:16px;padding:10px;border-radius:10px;border:1px solid #666;background:#111;color:#fff;box-sizing:border-box');
+    campo.placeholder = 'Incolla qui URL_STATO';
+    campo.autocapitalize = 'off';
+    campo.autocomplete = 'off';
+    const salva = crea('button', 'Salva', b + '#0a84ff');
+    p.append(campo, salva);
+    if (!urlStato) {
+      ['occupato', 'libero'].forEach((modo) => {
+        const prova = crea('button', 'Prova ' + modo, b + '#444');
+        prova.type = 'button';
+        prova.addEventListener('click', () => { usaProva(modo); aggiorna(); });
+        p.append(prova);
+      });
+    }
+    p.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const u = campo.value.trim();
+      if (!/^https:\/\/script\.google\.com\/\S+\/exec\?k=[\w-]+$/.test(u)) {
+        campo.value = '';
+        campo.placeholder = 'Indirizzo non valido, riprova';
+        return;
+      }
+      urlStato = u;
+      GM.setValue('url', u);
+      libero = false;
+      mancano = ['Controllo i task...'];
+      p.remove();
+      chiediStato();
+      aggiorna();
+    });
+    document.body.append(p);
+  }
+
+  // ---- Pagine ----
+  const idReel = () => (location.pathname.match(/\/reels?\/([\w-]+)/) || [])[1] || null;
+  const inChat = () => location.pathname.startsWith('/direct/t/');
+  const inHome = () => location.pathname === '/';
+  const inEsplora = () => location.pathname.startsWith('/explore');
+  const inReel = () => /^\/reels?(\/|$)/.test(location.pathname) || !!idReel() || !!reelAperto();
+  const inFeed = () => inHome() || inEsplora() || inReel();
+
+  // ---- Contatore ----
+  const leggi = () => Number(localStorage.getItem(CONTATORE)) || 0;
+  const scrivi = (n) => localStorage.setItem(CONTATORE, n);
+
+  function contaFeed() {
+    if (inHome()) {
+      const el = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+      const post = el && el.closest('article');
+      if (post && post !== ultimoPost) {
+        if (ultimoPost) scrivi(leggi() + 1);
+        ultimoPost = post;
+      }
+    } else if (inEsplora()) {
+      const s = Math.floor(scrollY / innerHeight);
+      if (s > maxSchermate) {
+        scrivi(leggi() + s - maxSchermate);
+        maxSchermate = s;
+      }
+    }
+  }
+
+  // ---- Problemi ----
+  const caso = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+
+  function nuovoProblema() {
+    const tipi = [
+      () => { const a = caso(12, 19), b = caso(4, 9), c = caso(11, 45); return [`${a} × ${b} − ${c}`, a * b - c]; },
+      () => { const x = caso(3, 15), a = caso(3, 9), b = caso(5, 30); return [`${a}x + ${b} = ${a * x + b}   x = ?`, x]; },
+      () => { const p = caso(1, 9) * 5, n = caso(3, 20) * 20; return [`${p}% di ${n}`, p * n / 100]; },
+      () => { const b = caso(3, 9), q = caso(12, 25), c = caso(10, 40); return [`${b * q} ÷ ${b} + ${c}`, q + c]; }
+    ];
+    return tipi[caso(0, tipi.length - 1)]();
+  }
+
+  function crea(tag, testo, stile) {
+    const e = document.createElement(tag);
+    if (testo) e.textContent = testo;
+    e.style.cssText = stile || '';
+    return e;
+  }
+
+  function mostraProblema() {
+    if (document.getElementById('ib-quiz')) return;
+    const [testo, risultato] = nuovoProblema();
+    soluzione = risultato;
+    document.querySelectorAll('video').forEach((v) => v.pause());
+
+    const box = crea('form');
+    box.id = 'ib-quiz';
+    const carta = crea('div');
+    carta.className = 'ib-carta';
+    const titolo = crea('div', 'Pausa');
+    titolo.className = 'ib-titolo';
+    const sotto = crea('div', `${SCROLL_MAX} scroll fatti. Risolvi per continuare.`);
+    sotto.className = 'ib-sotto';
+    const domanda = crea('div', testo);
+    domanda.className = 'ib-domanda';
+    const campo = crea('input');
+    campo.inputMode = 'numeric';
+    campo.autocomplete = 'off';
+    campo.placeholder = 'Risposta';
+    const esito = crea('div');
+    esito.className = 'ib-esito';
+    const ok = crea('button', 'Continua');
+    ok.className = 'ib-primario';
+    const chat = crea('a', 'Vai ai messaggi');
+    chat.href = '/direct/inbox/';
+    carta.append(titolo, sotto, domanda, campo, esito, ok, chat);
+    box.append(carta);
+    box.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (campo.value.trim() !== '' && Number(campo.value) === soluzione) {
+        scrivi(0);
+        box.remove();
+        return;
+      }
+      const [t, r] = nuovoProblema();
+      soluzione = r;
+      domanda.textContent = t;
+      campo.value = '';
+      esito.textContent = 'Sbagliato, prova questo.';
+    });
+    document.body.append(box);
+  }
+
+  // ---- Avviso con i task mancanti ----
+  function avviso(mostra) {
+    let a = document.getElementById('ib-avviso');
+    if (!mostra) { if (a) a.remove(); return; }
+    const chiave = JSON.stringify(mancano);
+    if (a && a.dataset.chiave === chiave) return;
+    if (a) a.remove();
+    a = crea('div');
+    a.id = 'ib-avviso';
+    a.className = 'ib-carta';
+    a.dataset.chiave = chiave;
+    const titolo = crea('div', 'Prima finisci');
+    titolo.className = 'ib-titolo';
+    a.append(titolo);
+    [...mancano].sort().forEach((t) => {
+      const m = t.match(/^(\d{2}:\d{2}) (.*)$/);
+      const riga = crea('div');
+      riga.className = 'ib-riga';
+      riga.append(crea('i'), crea('span', m ? m[2] : t));
+      if (m) riga.append(crea('time', m[1]));
+      a.append(riga);
+    });
+    document.body.append(a);
+  }
+
+  // ---- Stile: visibility e non display, altrimenti Instagram carica post all'infinito ----
+  const stile = document.createElement('style');
+  stile.textContent = `
+    .ib-via { display: none !important; }
+    a, button, [role="button"], img { -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }
+    a, button, [role="button"] { -webkit-user-select: none; user-select: none; }
+    * { scrollbar-width: none !important; }
+    *::-webkit-scrollbar { display: none !important; }
+    html.ib-chat [role="row"], html.ib-chat [role="row"] * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    html.ib-occupato .ib-reels { display: none !important; }
+    input, textarea, select, [contenteditable="true"], [role="textbox"] { font-size: 16px !important; }
+    .ib-carta { --carta: rgba(255,255,255,.92); --testo: #111; --tenue: #737373; --linea: rgba(0,0,0,.1);
+      background: var(--carta); color: var(--testo); border: 1px solid var(--linea); border-radius: 22px; padding: 20px;
+      box-sizing: border-box; font: 16px/1.35 -apple-system, system-ui, sans-serif; box-shadow: 0 10px 40px rgba(0,0,0,.25);
+      -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
+    html.ib-scuro .ib-carta { --carta: rgba(32,35,40,.92); --testo: #f5f5f5; --tenue: #a0a4aa; --linea: rgba(255,255,255,.1); }
+    .ib-titolo { font-size: 20px; font-weight: 700; margin-bottom: 6px; }
+    .ib-sotto { color: var(--tenue); }
+    #ib-avviso { position: fixed; left: 16px; right: 16px; top: 42%; max-height: 40vh; overflow-y: auto; z-index: 2147483645; }
+    .ib-riga { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid var(--linea); }
+    .ib-riga i { flex: none; width: 18px; height: 18px; border: 2px solid var(--tenue); border-radius: 50%; box-sizing: border-box; }
+    .ib-riga span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .ib-riga time { color: var(--tenue); font-variant-numeric: tabular-nums; }
+    #ib-quiz { position: fixed; inset: 0; z-index: 2147483647; background: rgba(0,0,0,.45); display: flex; justify-content: center;
+      align-items: flex-start; padding: 14vh 20px 20px; box-sizing: border-box; -webkit-backdrop-filter: blur(28px); backdrop-filter: blur(28px); }
+    #ib-quiz .ib-carta { width: 100%; max-width: 360px; display: flex; flex-direction: column; text-align: center; }
+    .ib-domanda { font-size: 32px; font-weight: 700; margin: 22px 0 16px; font-variant-numeric: tabular-nums; }
+    #ib-quiz input { font-size: 22px !important; text-align: center; padding: 12px; border-radius: 14px; border: 1px solid var(--linea);
+      background: rgba(128,128,128,.14); color: inherit; outline: none; width: 100%; box-sizing: border-box; }
+    .ib-esito { min-height: 22px; margin: 8px 0; color: #ed4956; font-size: 14px; }
+    .ib-primario { font: 600 16px -apple-system, system-ui, sans-serif; padding: 14px; border: 0; border-radius: 14px; background: #0095f6; color: #fff; }
+    #ib-quiz a { color: #0095f6; padding: 14px 0 0; text-decoration: none; }
+    .ib-nav { background: rgba(255,255,255,.75) !important; -webkit-backdrop-filter: blur(22px) saturate(1.6) !important; backdrop-filter: blur(22px) saturate(1.6) !important; }
+    html.ib-scuro .ib-nav { background: rgba(12,16,20,.72) !important; }
+    .ib-nav div { background-color: transparent !important; }
+    .ib-nav a, .ib-nav [role="button"] { transition: transform .18s cubic-bezier(.2,.9,.3,1.3); }
+    .ib-nav a:active, .ib-nav [role="button"]:active { transform: scale(.84); }
+    html.ib-occupato a[href="/reels/"] { display: none !important; }
+    html.ib-occupato.ib-home article,
+    html.ib-occupato.ib-esplora main a[href*="/p/"],
+    html.ib-occupato.ib-esplora main a[href*="/reel/"] { visibility: hidden !important; pointer-events: none !important; }
+    html.ib-occupato.ib-home article * { visibility: hidden !important; }
+    html.ib-occupato.ib-home, html.ib-occupato.ib-home body { overflow: hidden !important; }
+  `;
+
+  // ---- Ciclo principale ----
+  function aggiorna() {
+    const html = document.documentElement;
+    if (!html || !document.body) return;
+    if (!stile.isConnected) (document.head || html).append(stile);
+
+    if (location.pathname !== percorsoPrec) {
+      percorsoPrec = location.pathname;
+      ultimoPost = null;
+      maxSchermate = 0;
+    }
+
+    html.classList.toggle('ib-occupato', !libero);
+    html.classList.toggle('ib-home', inHome());
+    html.classList.toggle('ib-chat', inChat());
+    html.classList.toggle('ib-esplora', inEsplora());
+    const luce = (getComputedStyle(document.body).backgroundColor.match(/[\d.]+/g) || []).map(Number);
+    const trasparente = luce.length < 3 || luce[3] === 0;
+    html.classList.toggle('ib-scuro', trasparente ? matchMedia('(prefers-color-scheme: dark)').matches : luce[0] + luce[1] + luce[2] < 380);
+    avviso(!libero && inHome());
+    pannello(pronto && !verificato && inHome());
+
+    const quiz = document.getElementById('ib-quiz');
+    if (!libero) {
+      if (quiz) quiz.remove();
+      if (inHome()) document.querySelectorAll('article video').forEach((v) => v.pause());
+      if (/^\/reels\/?$/.test(location.pathname)) { location.replace('/'); return; }
+      // Si vede solo il reel aperto: se cambia, torna a quello
+      const id = idReel();
+      if (!id) reelPermesso = null;
+      else if (!reelPermesso) reelPermesso = id;
+      else if (id !== reelPermesso) location.replace(`/reel/${reelPermesso}/`);
+      return;
+    }
+
+    reelPermesso = null;
+    if (!inFeed()) { if (quiz) quiz.remove(); return; }
+    if (!quiz) contaFeed();
+    if (leggi() >= SCROLL_MAX) mostraProblema();
+  }
+
+  // ---- Tocchi ----
+  let x0 = 0, y0 = 0;
+  addEventListener('touchstart', (e) => {
+    x0 = e.touches[0].clientX;
+    y0 = e.touches[0].clientY;
+  }, { capture: true, passive: true });
+
+  addEventListener('touchmove', (e) => {
+    const dx = Math.abs(e.touches[0].clientX - x0);
+    const dy = Math.abs(e.touches[0].clientY - y0);
+    if (dy <= dx) return;
+    if (e.target.closest && e.target.closest('#ib-avviso')) return;
+    const inCommenti = e.target.closest && e.target.closest('[role="dialog"] ul, textarea');
+    const bloccaReel = !libero && idReel() && !inCommenti;
+    if (bloccaReel || (!libero && inHome()) || document.getElementById('ib-quiz')) {
+      if (e.cancelable) e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, { capture: true, passive: false });
+
+  addEventListener('touchend', (e) => {
+    const su = y0 - e.changedTouches[0].clientY;
+    if (libero && inReel() && su > 60 && !document.getElementById('ib-quiz')) {
+      scrivi(leggi() + 1);
+      aggiorna();
+    }
+  }, { capture: true, passive: true });
+
+  // ---- Reel aperto (anche sopra la chat): blocca il passaggio al successivo ----
+  let fermo = null, altezza = 0, videoPrec = null;
+
+  function reelAperto() {
+    if (location.pathname.startsWith('/stories')) return null;
+    const x = innerWidth / 2, y = innerHeight / 2;
+    return [...document.querySelectorAll('video')].find((v) => {
+      const r = v.getBoundingClientRect();
+      return r.width > innerWidth * 0.9 && r.height > innerHeight * 0.4 &&
+        r.left < x && r.right > x && r.top < y && r.bottom > y &&
+        getComputedStyle(v).visibility !== 'hidden';
+    }) || null;
+  }
+
+  function contenitore(el) {
+    for (; el && el !== document.body; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight + 5 && /auto|scroll/.test(getComputedStyle(el).overflowY)) return el;
+    }
+    return document.scrollingElement;
+  }
+
+  setInterval(() => {
+    const v = libero ? null : reelAperto();
+    if (!v && fermo) {
+      fermo.style.removeProperty('overflow-y');
+      fermo.style.removeProperty('touch-action');
+      fermo = null;
+    }
+    if (v && v === videoPrec && !fermo) {
+      fermo = contenitore(v);
+      altezza = fermo.scrollTop;
+    }
+    if (fermo) {
+      fermo.style.setProperty('overflow-y', 'hidden', 'important');
+      fermo.style.setProperty('touch-action', 'none', 'important');
+    }
+    videoPrec = v;
+  }, 150);
+
+  addEventListener('scroll', () => {
+    if (fermo && Math.abs(fermo.scrollTop - altezza) > 1) fermo.scrollTop = altezza;
+  }, true);
+
+  addEventListener('touchmove', (e) => {
+    const v = libero ? null : reelAperto();
+    if (!v) return;
+    const c = contenitore(e.target);
+    if (c !== document.scrollingElement && c !== fermo && !c.contains(v)) return; // commenti
+    if (e.cancelable) e.preventDefault();
+    e.stopImmediatePropagation();
+  }, { capture: true, passive: false });
+
+  document.addEventListener('visibilitychange', chiediStato);
+  // ---- Aspetto da app: via i banner "Apri" e "Usa l'app" ----
+  function togliMeta() {
+    document.querySelectorAll('meta[name="apple-itunes-app"]').forEach((m) => m.remove());
+  }
+
+  function togliUsaApp() {
+    document.querySelectorAll('a, button, [role="button"], span').forEach((el) => {
+      const t = el.textContent;
+      if (t.length > 20 || !/^\s*(usa l.app|apri l.app|apri app|use the app|open app|open the app)\s*$/i.test(t)) return;
+      let barra = null;
+      for (let p = el; p && p !== document.body; p = p.parentElement) {
+        const b = p.getBoundingClientRect();
+        if (b.height > 130 || p.querySelector('a[href="/direct/inbox/"], main, article')) break;
+        if (b.width > innerWidth * 0.9 && b.height > 0) barra = p;
+      }
+      if (barra) barra.classList.add('ib-via');
+    });
+  }
+
+  function togliPopup() {
+    document.querySelectorAll('[role="dialog"]').forEach((d) => {
+      if (!/usa l.app|apri l.app|apri instagram|use the app|open instagram|open app/i.test(d.textContent)) return;
+      const no = [...d.querySelectorAll('button, [role="button"]')].find((b) => /^\s*(non ora|not now)\s*$/i.test(b.textContent));
+      if (no) no.click();
+    });
+  }
+
+  function vestiBarra() {
+    // toglie anche lo spazio vuoto lasciato dall'icona dei reel
+    document.querySelectorAll('a[href="/reels/"]:not(.ib-visto)').forEach((a) => {
+      a.classList.add('ib-visto');
+      let p = a;
+      while (p.parentElement && p.parentElement !== document.body && !p.parentElement.querySelector('a[href="/direct/inbox/"]')) p = p.parentElement;
+      if (p.parentElement && p.parentElement !== document.body) p.classList.add('ib-reels');
+    });
+    if (location.pathname === '/direct/inbox/') {
+      document.querySelectorAll('button[aria-label], [role="button"][aria-label]').forEach((b) => {
+        if (/^(avanti|next)$/i.test(b.getAttribute('aria-label'))) b.classList.add('ib-via');
+      });
+    }
+    if (document.querySelector('.ib-nav')) return;
+    const chat = [...document.querySelectorAll('a[href="/direct/inbox/"]')].find((a) => a.getBoundingClientRect().top > innerHeight * 0.8);
+    let barra = null;
+    for (let p = chat; p && p !== document.body; p = p.parentElement) {
+      const b = p.getBoundingClientRect();
+      if (b.height > 110) break;
+      if (b.width > innerWidth * 0.95) barra = p;
+    }
+    if (barra) barra.classList.add('ib-nav');
+  }
+
+  // ---- Transizioni ----
+  let copia = null; // fotogramma della storia che esce, preso al tocco
+
+  function fotografa() {
+    const el = radice();
+    if (!el) return null;
+    const b = el.getBoundingClientRect();
+    const c = el.cloneNode(true);
+    const veri = el.querySelectorAll('video'), finti = c.querySelectorAll('video');
+    veri.forEach((v, i) => {
+      const t = document.createElement('canvas');
+      t.width = v.videoWidth || 1;
+      t.height = v.videoHeight || 1;
+      try { t.getContext('2d').drawImage(v, 0, 0, t.width, t.height); } catch (e) { /* resta nero */ }
+      t.className = finti[i].className;
+      t.style.cssText = finti[i].style.cssText + ';object-fit:cover;width:100%;height:100%';
+      finti[i].replaceWith(t);
+    });
+    const guscio = crea('div', '', `position:fixed;left:${b.left}px;top:${b.top}px;width:${b.width}px;height:${b.height}px;overflow:hidden;z-index:2147483000;pointer-events:none;background:#000`);
+    guscio.className = 'ib-copia';
+    c.style.width = '100%';
+    c.style.height = '100%';
+    guscio.append(c);
+    return { guscio, quando: Date.now() };
+  }
+
+  let pagina = location.pathname;
+  let indietro = false;
+  const utenteStoria = (p) => (p.match(/^\/stories\/([^/]+)/) || [])[1] || null;
+
+  addEventListener('touchend', (e) => {
+    const x = e.changedTouches[0].clientX, dx = x - x0;
+    indietro = Math.abs(dx) > 40 ? dx > 0 : x < innerWidth / 3;
+    copia = utenteStoria(location.pathname) ? fotografa() : null;
+  }, { capture: true, passive: true });
+
+  function radice() {
+    let trovato = null;
+    const sotto = document.elementsFromPoint(innerWidth / 2, innerHeight / 2)
+      .find((e) => !e.closest('#ib-avviso, #ib-pannello, #ib-quiz, .ib-copia'));
+    for (let p = sotto; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+      const b = p.getBoundingClientRect();
+      if (b.width > innerWidth * 0.9 && b.height > innerHeight * 0.6) trovato = p;
+    }
+    return trovato;
+  }
+
+  function transizione(da, a) {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches || document.getElementById('ib-quiz')) return;
+    const s0 = utenteStoria(da), s1 = utenteStoria(a);
+    let inizio, durata = 260;
+    if (s0 && s1) {
+      if (s0 === s1) return; // stessa persona: cambio immediato, come nell'app
+      const v = indietro ? -1 : 1;
+      inizio = { transform: `perspective(900px) translateX(${v * 100}%) rotateY(${v * 90}deg)`, transformOrigin: v > 0 ? 'left center' : 'right center', filter: 'brightness(0.4)' };
+      durata = 380;
+      if (copia && Date.now() - copia.quando < 1200) {
+        const g = copia.guscio;
+        g.style.transformOrigin = v > 0 ? 'right center' : 'left center';
+        document.body.append(g);
+        const via = g.animate([
+          { transform: 'perspective(900px) translateX(0) rotateY(0deg)', filter: 'brightness(1)' },
+          { transform: `perspective(900px) translateX(${-v * 100}%) rotateY(${-v * 90}deg)`, filter: 'brightness(0.4)' }
+        ], { duration: durata, easing: 'cubic-bezier(0.3, 0.7, 0.3, 1)', fill: 'forwards' });
+        via.onfinish = via.oncancel = () => g.remove();
+        setTimeout(() => g.remove(), durata + 300);
+      }
+      copia = null;
+    } else if (s1) {
+      inizio = { transform: 'scale(0.85)', opacity: 0 };
+    } else if (/^\/direct\/t\//.test(a) && !/^\/direct\/t\//.test(da)) {
+      inizio = { transform: 'translateX(100%)' };
+    } else {
+      inizio = { opacity: 0.3 };
+      durata = 180;
+    }
+    const el = radice();
+    if (!el) return;
+    const cubo = !!inizio.transformOrigin;
+    const fine = { transform: cubo ? 'perspective(900px) translateX(0) rotateY(0deg)' : 'none', opacity: 1 };
+    if (cubo) fine.filter = 'brightness(1)';
+    if (inizio.transformOrigin) fine.transformOrigin = inizio.transformOrigin;
+    el.animate([Object.assign({ transform: 'none', opacity: 1 }, inizio), fine], { duration: durata, easing: cubo ? 'cubic-bezier(0.3, 0.7, 0.3, 1)' : 'cubic-bezier(0.22, 0.8, 0.3, 1)' });
+  }
+
+  // ---- Storie a tutta larghezza: la barra "Invia messaggio" va sopra la foto ----
+  let scheda = null, barra = null, ritocchi = [], misura = '', prove = 0, ultimaProva = 0;
+
+  function ritocca(el, stili) {
+    ritocchi.push([el, el.getAttribute('style')]);
+    Object.keys(stili).forEach((k) => el.style.setProperty(k, stili[k], 'important'));
+  }
+
+  function annullaStoria() {
+    ritocchi.reverse().forEach(([el, prima]) => { if (prima === null) el.removeAttribute('style'); else el.setAttribute('style', prima); });
+    ritocchi = [];
+    scheda = null;
+    barra = null;
+  }
+
+  // la barra sta appena sotto la foto: la trova dalla posizione, non dal testo
+  function trovaBarra(sottoY, larghezza) {
+    for (const dy of [34, 22, 46]) {
+      const y = sottoY + dy;
+      if (y >= innerHeight) continue;
+      for (const x of [innerWidth * 0.35, innerWidth * 0.5]) {
+        let trovata = null;
+        for (let p = document.elementFromPoint(x, y); p && p !== document.body; p = p.parentElement) {
+          const b = p.getBoundingClientRect();
+          if (b.height > 130 || b.top < sottoY - 12) break;
+          if (b.width > larghezza * 0.8) trovata = p;
+        }
+        if (trovata) return trovata;
+      }
+    }
+    return null;
+  }
+
+  function allargaStoria() {
+    if (!utenteStoria(location.pathname) || innerWidth > innerHeight) { if (scheda) annullaStoria(); return; }
+    const ora = location.pathname + innerWidth + 'x' + innerHeight;
+    if (ora !== misura) { misura = ora; prove = 0; }
+    if (scheda) {
+      const vivo = scheda.isConnected && scheda.style.transform && (!barra || (barra.isConnected && barra.style.transform));
+      const riprova = !barra && prove < 6 && Date.now() - ultimaProva > 500;
+      if (vivo && !riprova) return;
+      annullaStoria();
+    }
+    prove += 1;
+    ultimaProva = Date.now();
+    const media = [...document.querySelectorAll('video, img')].find((m) => {
+      if (m.closest('.ib-copia')) return false;
+      const b = m.getBoundingClientRect();
+      return m.offsetHeight > innerHeight * 0.5 && m.offsetWidth > innerWidth * 0.6 && b.left < innerWidth / 2 && b.right > innerWidth / 2;
+    });
+    if (!media) return;
+    let c = null;
+    for (let p = media; p && p !== document.body && p.offsetWidth <= innerWidth * 0.97; p = p.parentElement) c = p;
+    if (!c || c.offsetHeight < innerHeight * 0.5) return;
+    const scala = innerWidth / c.offsetWidth;
+    if (scala < 1.02 || scala > 1.4) return;
+    const b = trovaBarra(media.getBoundingClientRect().bottom, c.offsetWidth);
+    scheda = c;
+    ritocca(c, { transform: `scale(${scala})`, 'transform-origin': 'top center' });
+    if (!b) return;
+    barra = b;
+    const dentro = c.contains(b);
+    const su = Math.max(0, b.getBoundingClientRect().bottom - innerHeight) / (dentro ? scala : 1);
+    const stili = { transform: `translateY(${-su}px)`, 'z-index': '999', filter: 'drop-shadow(0 0 3px rgba(0,0,0,.7))' };
+    if (getComputedStyle(b).position === 'static') stili.position = 'relative';
+    ritocca(b, stili);
+    // sfondo nero della barra: trasparente, cosi si vede la foto dietro
+    [b, ...b.querySelectorAll('div, form')].forEach((e) => {
+      if (/^rgb\(0, 0, 0\)$/.test(getComputedStyle(e).backgroundColor)) ritocca(e, { 'background-color': 'transparent' });
+    });
+  }
+
+  // ---- Chat: tieni premuto un messaggio per reagire, come nell'app ----
+  let pressione = null, saltaClic = 0;
+
+  function passaSopra(el, x, y) {
+    const o = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y };
+    const p = Object.assign({ pointerType: 'mouse', pointerId: 1, isPrimary: true }, o);
+    el.dispatchEvent(new PointerEvent('pointerover', p));
+    el.dispatchEvent(new MouseEvent('mouseover', o));
+    el.dispatchEvent(new PointerEvent('pointermove', p));
+    el.dispatchEvent(new MouseEvent('mousemove', o));
+  }
+
+  function cercaReagisci(el) {
+    for (let p = el, n = 0; p && p !== document.body && n < 14; p = p.parentElement, n += 1) {
+      if (p.offsetHeight > innerHeight * 0.9) break;
+      const e = [...p.querySelectorAll('[aria-label], title')].find((t) =>
+        /^(reagisci|aggiungi (una )?reazione|react|add reaction)/i.test(t.getAttribute('aria-label') || t.textContent));
+      if (e) return e.closest('button, [role="button"]') || e.parentElement;
+    }
+    return null;
+  }
+
+  function reagisci(el, x, y) {
+    passaSopra(el, x, y);
+    let n = 0;
+    const attesa = setInterval(() => {
+      const b = cercaReagisci(el);
+      if (b) b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+      n += 1;
+      if (b || n > 12) clearInterval(attesa);
+    }, 50);
+  }
+
+  const lasciaPressione = () => { clearTimeout(pressione); pressione = null; };
+
+  addEventListener('touchstart', (e) => {
+    lasciaPressione();
+    saltaClic = 0;
+    if (!inChat() || e.touches.length > 1 || reelAperto()) return;
+    const el = e.target, t = e.touches[0];
+    if (!el.closest || el.closest('textarea, input, [contenteditable="true"], [role="textbox"], header, [role="dialog"]')) return;
+    const x = t.clientX, y = t.clientY;
+    pressione = setTimeout(() => { saltaClic = Date.now(); reagisci(el, x, y); }, 380);
+  }, { capture: true, passive: true });
+  addEventListener('touchmove', (e) => {
+    if (pressione && Math.hypot(e.touches[0].clientX - x0, e.touches[0].clientY - y0) > 10) lasciaPressione();
+  }, { capture: true, passive: true });
+  addEventListener('touchcancel', lasciaPressione, true);
+  addEventListener('touchend', (e) => {
+    lasciaPressione();
+    if (saltaClic && e.cancelable) e.preventDefault(); // non aprire il reel dopo la pressione lunga
+  }, { capture: true, passive: false });
+  addEventListener('click', (e) => {
+    if (!e.isTrusted) return;
+    if (saltaClic && Date.now() - saltaClic < 5000) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    saltaClic = 0;
+  }, true);
+
+  new MutationObserver(() => {
+    togliMeta();
+    allargaStoria();
+    if (location.pathname !== pagina) {
+      const da = pagina;
+      pagina = location.pathname;
+      transizione(da, pagina);
+    }
+  }).observe(document, { childList: true, subtree: true });
+
+  togliMeta();
+  setInterval(() => { if (document.body) { togliUsaApp(); togliPopup(); vestiBarra(); } }, 700);
+  setInterval(() => { if (document.body) allargaStoria(); }, 200);
+
+  avvia();
+  setInterval(chiediStato, 60000);
+  setInterval(aggiorna, 300);
+})();
