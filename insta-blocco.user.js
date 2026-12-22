@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      1.8
+// @version      1.9
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -118,6 +118,7 @@
 
   // ---- Pagine ----
   const idReel = () => (location.pathname.match(/\/reels?\/([\w-]+)/) || [])[1] || null;
+  const editor = (p) => /^\/(create|stories\/create)(\/|$)/.test(p); // qui lo script non tocca niente
   const inChat = () => location.pathname.startsWith('/direct/t/');
   const inHome = () => location.pathname === '/';
   const inEsplora = () => location.pathname.startsWith('/explore');
@@ -244,7 +245,7 @@
     *::-webkit-scrollbar { display: none !important; }
     html.ib-chat [role="row"], html.ib-chat [role="row"] * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
     html.ib-occupato .ib-reels { display: none !important; }
-    input, textarea, select, [contenteditable="true"], [role="textbox"] { font-size: 16px !important; }
+    html:not(.ib-editor) :is(input, textarea, select, [contenteditable="true"], [role="textbox"]) { font-size: 16px !important; }
     .ib-carta { --carta: rgba(255,255,255,.92); --testo: #111; --tenue: #737373; --linea: rgba(0,0,0,.1);
       background: var(--carta); color: var(--testo); border: 1px solid var(--linea); border-radius: 22px; padding: 20px;
       box-sizing: border-box; font: 16px/1.35 -apple-system, system-ui, sans-serif; box-shadow: 0 10px 40px rgba(0,0,0,.25);
@@ -294,6 +295,7 @@
     html.classList.toggle('ib-occupato', !libero);
     html.classList.toggle('ib-home', inHome());
     html.classList.toggle('ib-chat', inChat());
+    html.classList.toggle('ib-editor', editor(location.pathname));
     html.classList.toggle('ib-esplora', inEsplora());
     const luce = (getComputedStyle(document.body).backgroundColor.match(/[\d.]+/g) || []).map(Number);
     const trasparente = luce.length < 3 || luce[3] === 0;
@@ -560,7 +562,7 @@
 
   let pagina = location.pathname;
   let indietro = false;
-  const utenteStoria = (p) => (p.match(/^\/stories\/([^/]+)/) || [])[1] || null;
+  const utenteStoria = (p) => ((!editor(p) && p.match(/^\/stories\/([^/]+)/)) || [])[1] || null;
 
   addEventListener('touchend', (e) => {
     const x = e.changedTouches[0].clientX, dx = x - x0;
@@ -582,6 +584,7 @@
 
   function transizione(da, a) {
     if (matchMedia('(prefers-reduced-motion: reduce)').matches || document.getElementById('ib-quiz')) return;
+    if (editor(da) || editor(a)) return;
     const s0 = utenteStoria(da), s1 = utenteStoria(a);
     let inizio, durata = 260;
     if (s0 && s1) {
@@ -597,7 +600,11 @@
     }
     const el = radice();
     if (!el) return;
-    el.animate([Object.assign({ transform: 'none', opacity: 1 }, inizio), { transform: 'none', opacity: 1 }], { duration: durata, easing: 'cubic-bezier(0.22, 0.8, 0.3, 1)' });
+    // anima solo cio che serve: azzerare transform sposta gli elementi che Instagram centra cosi
+    const fine = {};
+    if ('transform' in inizio) fine.transform = 'none';
+    if ('opacity' in inizio) fine.opacity = 1;
+    el.animate([inizio, fine], { duration: durata, easing: 'cubic-bezier(0.22, 0.8, 0.3, 1)' });
   }
 
   // ---- Storie a tutta larghezza: la barra "Invia messaggio" va sopra la foto ----
@@ -875,7 +882,7 @@
   }).observe(document, { childList: true, subtree: true });
 
   togliMeta();
-  setInterval(() => { if (document.body) { togliUsaApp(); togliPopup(); vestiBarra(); } }, 700);
+  setInterval(() => { if (document.body && !editor(location.pathname)) { togliUsaApp(); togliPopup(); vestiBarra(); } }, 700);
   setInterval(() => { if (document.body) allargaStoria(); }, 200);
 
   avvia();
