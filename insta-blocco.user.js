@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      1.7
+// @version      1.8
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -690,22 +690,28 @@
     el.dispatchEvent(new MouseEvent('mousemove', o));
   }
 
-  function cercaReagisci(el) {
+  const REAGISCI = /^(reagisci|aggiungi (una )?reazione|react|add reaction)/i;
+  const RISPONDI = /^(rispondi|reply)/i;
+  const ALTRO = /^(altr[oe]|vedi altr|mostra altr|more|see more)/i;
+
+  function cercaPulsante(el, nome) {
     for (let p = el, n = 0; p && p !== document.body && n < 14; p = p.parentElement, n += 1) {
       if (p.offsetHeight > innerHeight * 0.9) break;
       const e = [...p.querySelectorAll('[aria-label], title')].find((t) =>
-        /^(reagisci|aggiungi (una )?reazione|react|add reaction)/i.test(t.getAttribute('aria-label') || t.textContent));
+        nome.test((t.getAttribute('aria-label') || t.textContent).trim()));
       if (e) return e.closest('button, [role="button"]') || e.parentElement;
     }
     return null;
   }
 
+  const premi = (b) => b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+
   function reagisci(el, x, y) {
     passaSopra(el, x, y);
     let n = 0;
     const attesa = setInterval(() => {
-      const b = cercaReagisci(el);
-      if (b) b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+      const b = cercaPulsante(el, REAGISCI);
+      if (b) premi(b);
       n += 1;
       if (b || n > 12) clearInterval(attesa);
     }, 50);
@@ -726,6 +732,125 @@
     if (pressione && Math.hypot(e.touches[0].clientX - x0, e.touches[0].clientY - y0) > 10) lasciaPressione();
   }, { capture: true, passive: true });
   addEventListener('touchcancel', lasciaPressione, true);
+
+  // ---- Chat: trascina un messaggio a destra per rispondere, come nell'app ----
+  const SOGLIA = 56;
+  let trascino = null;
+
+  function rigaDi(el) {
+    for (let p = el; p && p !== document.body; p = p.parentElement) {
+      if (p.scrollWidth > p.clientWidth + 5 && /auto|scroll/.test(getComputedStyle(p).overflowX)) return null; // caroselli
+      if (p.offsetWidth > innerWidth * 0.85) {
+        return p.querySelector('textarea, input, [contenteditable="true"], [role="textbox"], a[href="/direct/inbox/"]') ? null : p;
+      }
+    }
+    return null;
+  }
+
+  function creaFreccia(riga) {
+    const b = riga.getBoundingClientRect();
+    const y = Math.min(Math.max((Math.max(b.top, 0) + Math.min(b.bottom, innerHeight)) / 2, 90), innerHeight - 90);
+    const f = crea('div', '', `position:fixed;left:14px;top:${y - 16}px;width:32px;height:32px;border-radius:50%;background:rgba(128,128,128,.35);z-index:2147482000;pointer-events:none;display:flex;align-items:center;justify-content:center;opacity:0;transform:scale(.5)`);
+    f.id = 'ib-freccia';
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '18');
+    svg.setAttribute('height', '18');
+    const t = document.createElementNS(ns, 'path');
+    t.setAttribute('d', 'M9 5 3 11l6 6M3 11h10a8 8 0 0 1 8 8');
+    t.setAttribute('fill', 'none');
+    t.setAttribute('stroke', document.documentElement.classList.contains('ib-scuro') ? '#fff' : '#111');
+    t.setAttribute('stroke-width', '2.4');
+    t.setAttribute('stroke-linecap', 'round');
+    t.setAttribute('stroke-linejoin', 'round');
+    svg.append(t);
+    f.append(svg);
+    document.body.append(f);
+    return f;
+  }
+
+  function rispondi(el, x, y) {
+    const esci = () => {
+      const o = { bubbles: true, composed: true, clientX: 0, clientY: 0, relatedTarget: document.body };
+      el.dispatchEvent(new PointerEvent('pointerout', Object.assign({ pointerType: 'mouse', pointerId: 1, isPrimary: true }, o)));
+      el.dispatchEvent(new MouseEvent('mouseout', o));
+    };
+    const subito = cercaPulsante(el, RISPONDI); // nel gesto stesso, cosi la tastiera puo aprirsi
+    if (subito) { premi(subito); esci(); return; }
+    passaSopra(el, x, y);
+    let n = 0, menu = false;
+    const attesa = setInterval(() => {
+      n += 1;
+      let b = cercaPulsante(el, RISPONDI);
+      if (!b && menu) {
+        b = [...document.querySelectorAll('[role="menuitem"], [role="menu"] [role="button"], [role="dialog"] button, [role="dialog"] [role="button"]')]
+          .find((v) => /^(rispondi|reply)$/i.test(v.textContent.trim()));
+      }
+      if (b) { premi(b); esci(); clearInterval(attesa); return; }
+      if (!menu && n === 8) { // a volte Rispondi sta dentro i tre puntini
+        const altro = cercaPulsante(el, ALTRO);
+        if (altro) { premi(altro); menu = true; }
+      }
+      if (n > 24) { esci(); clearInterval(attesa); }
+    }, 50);
+  }
+
+  function fineTrascino(annulla) {
+    const t = trascino;
+    trascino = null;
+    if (!t || !t.preso) return false;
+    t.riga.style.transition = 'translate .22s cubic-bezier(.2,.8,.3,1)';
+    t.riga.style.translate = '0px 0px';
+    t.freccia.style.transition = 'opacity .18s, transform .18s';
+    t.freccia.style.opacity = '0';
+    setTimeout(() => {
+      t.riga.style.removeProperty('transition');
+      t.riga.style.removeProperty('translate');
+      t.freccia.remove();
+    }, 240);
+    if (!annulla && t.dx >= SOGLIA) rispondi(t.el, t.x, t.y);
+    return true;
+  }
+
+  addEventListener('touchstart', (e) => {
+    fineTrascino(true);
+    if (!inChat() || e.touches.length > 1 || reelAperto()) return;
+    const el = e.target, t = e.touches[0];
+    if (t.clientX < 28 || !el.closest || el.closest('header, [role="dialog"], .ib-carta')) return; // il bordo resta al gesto "indietro" di Safari
+    trascino = { el, x: t.clientX, y: t.clientY, dx: 0, preso: false };
+  }, { capture: true, passive: true });
+
+  addEventListener('touchmove', (e) => {
+    const t = trascino;
+    if (!t) return;
+    if (e.touches.length > 1 || saltaClic) { fineTrascino(true); return; }
+    const dx = e.touches[0].clientX - t.x, dy = Math.abs(e.touches[0].clientY - t.y);
+    if (!t.preso) {
+      if (dy > 10 || dx < -10) { trascino = null; return; }
+      if (dx < 8 || dx < dy * 1.4) return;
+      t.riga = e.cancelable ? rigaDi(t.el) : null;
+      if (!t.riga) { trascino = null; return; }
+      t.preso = true;
+      lasciaPressione();
+      t.freccia = creaFreccia(t.riga);
+      passaSopra(t.el, t.x, t.y);
+    }
+    if (e.cancelable) e.preventDefault();
+    e.stopImmediatePropagation();
+    t.dx = Math.max(0, dx);
+    const spinta = t.dx < 70 ? t.dx : 70 + (t.dx - 70) * 0.18;
+    const quota = Math.min(t.dx / SOGLIA, 1);
+    t.riga.style.translate = `${spinta}px 0px`;
+    t.freccia.style.opacity = String(quota);
+    t.freccia.style.transform = `scale(${quota < 1 ? 0.5 + quota * 0.4 : 1.1})`;
+  }, { capture: true, passive: false });
+
+  addEventListener('touchcancel', () => fineTrascino(true), true);
+  addEventListener('touchend', (e) => {
+    if (fineTrascino(false) && e.cancelable) e.preventDefault();
+  }, { capture: true, passive: false });
+
   addEventListener('touchend', (e) => {
     lasciaPressione();
     if (saltaClic && e.cancelable) e.preventDefault(); // non aprire il reel dopo la pressione lunga
