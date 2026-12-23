@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      2.6
+// @version      2.7
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -766,7 +766,7 @@
     const dentro = c.contains(b);
     const su = Math.max(0, b.getBoundingClientRect().bottom - innerHeight + 10) / (dentro ? scala : 1);
     const stili = { transform: `translateY(${-su}px)`, 'z-index': '999',
-      'background-image': 'linear-gradient(transparent, rgba(0,0,0,.6) 45%)', 'box-shadow': '0 14px 0 rgba(0,0,0,.6)' };
+      'border-image': 'linear-gradient(transparent, rgba(0,0,0,.55) 70%) fill 0 / 0 / 34px 60px 20px 60px' };
     if (getComputedStyle(b).position === 'static') stili.position = 'relative';
     ritocca(b, stili);
     // sfondo nero della barra: trasparente, cosi si vede la foto dietro
@@ -849,14 +849,19 @@
     return editor(location.pathname) ? null : reelAperto();
   }
 
+  const AUDIO_NO = /disattivato|muted|\bmuto\b|audio off|^(ri)?attiva (l.)?audio$|^unmute/i;
   const nomeAudio = (e) => (e.getAttribute('aria-label') || e.textContent || '').trim();
 
   function pulsanteAudio() {
     for (const t of document.querySelectorAll('[aria-label], svg title')) {
       const nome = nomeAudio(t);
-      if (!AUDIO_NOME.test(nome) || t.closest('a, .ib-copia')) continue;
+      if (t.closest('a, .ib-copia')) continue;
       const el = t.closest('button, [role="button"]') || t.parentElement;
       const b = el.getBoundingClientRect();
+      // nelle storie basta un nome simile, ma solo nella testata in alto a destra
+      const testata = utenteStoria(location.pathname) && b.top < innerHeight * 0.2 && b.left > innerWidth * 0.5 && b.width < 60 &&
+        nome.length < 50 && !el.textContent.trim().replace(nome, '') && /\b(audio|volume|suono|mute|sound)\b/i.test(nome) && !/clip|original|brano|vocale|registra|messagg|chiamata/i.test(nome);
+      if (!AUDIO_NOME.test(nome) && !testata) continue;
       if (!b.width || b.width > 90 || b.top < 0 || b.bottom > innerHeight || b.left < 0 || b.right > innerWidth + 2) continue;
       // deve essere davvero in primo piano, non nella pagina coperta dal reel
       const sopra = document.elementsFromPoint(b.left + b.width / 2, b.top + b.height / 2).find((x) => !x.closest('.ib-carta'));
@@ -870,12 +875,37 @@
   let allineo = false;
   const disegno = (b) => (b ? b.nome + [...b.el.querySelectorAll('path, line, polygon, polyline')].map((x) => x.getAttribute('d') || x.getAttribute('points') || x.getAttribute('x1')).join() : '');
 
+  const disegniMuti = new Set();   // come appare l'icona quando Instagram e muto
+  const disegniAccesi = new Set();
+  const allineamenti = new WeakMap();
+  const accesiDaMe = new WeakSet(); // video che sento io ma che Instagram crede ancora muti
+
+  function iconaSbagliata(v, b) {
+    const d = disegno(b);
+    if (AUDIO_SI.test(b.nome) || disegniAccesi.has(d)) { accesiDaMe.delete(v); return false; }
+    return AUDIO_NO.test(b.nome) || accesiDaMe.has(v) || disegniMuti.has(d);
+  }
+
+  // icona barrata mentre si sente: succede se il pulsante compare dopo il video o se Instagram torna muto da solo
+  function controllaIcona() {
+    const v = silenzio || allineo || Date.now() < fermoFino ? null : videoAudio();
+    if (!v || v.muted || v.paused) return;
+    const b = pulsanteAudio();
+    if (!b) return;
+    if (!iconaSbagliata(v, b)) return;
+    const a = allineamenti.get(v) || { n: 0, quando: 0 };
+    if (a.n >= 4 || Date.now() - a.quando < 900) return;
+    allineamenti.set(v, { n: a.n + 1, quando: Date.now() });
+    allineaIcona(v);
+  }
+
   function allineaIcona(v) {
     const b = pulsanteAudio();
-    if (allineo || silenzio || !v.isConnected || (b && AUDIO_SI.test(b.nome))) return;
-    if (!b) { if (!utenteStoria(location.pathname)) segnalaAudio('pulsante non trovato'); return; } // storie senza audio: niente da accendere
+    if (allineo || silenzio || !v.isConnected || (b && !iconaSbagliata(v, b))) return;
+    if (!b) return; // puo comparire dopo: ci pensa controllaIcona
     allineo = true;
     const prima = disegno(b);
+    disegniMuti.add(prima);
     const finito = (ok) => {
       if (v.isConnected && v.muted && !silenzio) v.muted = false;
       allineo = false;
@@ -892,30 +922,39 @@
         const cambiata = disegno(pulsanteAudio()) !== prima;
         if (!cambiata && n < 10) return;
         clearInterval(attesa);
-        if (cambiata) setTimeout(() => finito(true), 60);
+        if (cambiata) {
+          const dopo = pulsanteAudio();
+          if (dopo) { disegniMuti.delete(disegno(dopo)); disegniAccesi.add(disegno(dopo)); }
+          accesiDaMe.delete(v);
+          setTimeout(() => finito(true), 60);
+        }
         else if (volta < 2) { v.muted = false; prova(volta + 1); } else finito(false);
       }, 30);
     };
     prova(1);
   }
 
+  const iconeTestata = () => [...document.querySelectorAll('button, [role="button"]')].filter((x) => {
+    const b = x.getBoundingClientRect();
+    return b.width > 0 && b.width < 90 && b.left > innerWidth * 0.55 && b.top >= 0 && b.bottom < innerHeight * 0.25 && !x.closest('.ib-copia');
+  }).map((x) => x.getAttribute('aria-label') || (x.querySelector('[aria-label]') || x).getAttribute('aria-label') || (x.querySelector('title') || {}).textContent || '?');
+
   // una volta sola: dice cosa non ha riconosciuto, per poterlo correggere
   function segnalaAudio(testo) {
     if (!reelAperto() && !utenteStoria(location.pathname)) return;
     try {
-      if (localStorage.getItem('ib_audio2')) return;
-      localStorage.setItem('ib_audio2', '1');
+      if (localStorage.getItem('ib_audio3')) return;
+      localStorage.setItem('ib_audio3', '1');
     } catch (e) { return; }
-    const nomi = [...document.querySelectorAll('button, [role="button"]')].filter((x) => {
-      const b = x.getBoundingClientRect();
-      return b.width > 0 && b.width < 90 && b.left > innerWidth * 0.55 && b.top >= 0 && b.bottom < innerHeight * 0.25;
-    }).map((x) => x.getAttribute('aria-label') || (x.querySelector('[aria-label]') || x).getAttribute('aria-label') || '?');
-    messaggio(`Audio: ${testo} [${nomi.join(', ')}]`);
+    messaggio(`Audio: ${testo} [${iconeTestata().join(', ')}]`);
   }
 
   function accendi(nelTocco) {
     const v = silenzio || Date.now() < fermoFino ? null : videoAudio();
     if (!v || !v.muted || allineo) return;
+    const icona = pulsanteAudio();
+    if (icona && !AUDIO_SI.test(icona.nome) && !disegniAccesi.has(disegno(icona))) disegniMuti.add(disegno(icona));
+    accesiDaMe.add(v);
     if (nelTocco) { // dentro il gesto e sempre permesso
       v.muted = false;
       setTimeout(() => { if (v.isConnected && !v.muted) allineaIcona(v); }, 150);
@@ -950,7 +989,17 @@
   }
   addEventListener('touchend', dopoTocco, { capture: true, passive: true });
   addEventListener('click', dopoTocco, true);
-  setInterval(() => { if (document.body && Date.now() - ultimoTocco > 1100) accendi(false); }, 250);
+  let senzaPulsante = 0;
+  setInterval(() => {
+    if (!document.body) return;
+    if (Date.now() - ultimoTocco > 1100) accendi(false);
+    controllaIcona();
+    // si sente, ma nella testata c'e un pulsante che non riconosco: lo segnala una volta sola
+    const v = videoAudio();
+    if (!v || v.muted || v.paused || pulsanteAudio()) { senzaPulsante = 0; return; }
+    senzaPulsante += 1;
+    if (senzaPulsante === 10 && iconeTestata().some((n) => !/^(chiudi|close|menu|altr[oei].*|more.*|pausa|pause|riproduci|play|metti in pausa|informazioni sulla conversazione|indietro|back)$/i.test(n))) segnalaAudio('pulsante non riconosciuto');
+  }, 250);
 
   // ---- Note: tocca foto o nome per aprire il profilo ----
   // Il foglio della nota non dice il nome utente: lo ricava da cio che la pagina ha gia mostrato.
