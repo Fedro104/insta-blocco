@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      2.0
+// @version      2.1
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -358,10 +358,44 @@
     const x = innerWidth / 2, y = innerHeight / 2;
     return [...document.querySelectorAll('video')].find((v) => {
       const r = v.getBoundingClientRect();
-      return r.width > innerWidth * 0.9 && r.height > innerHeight * 0.4 &&
+      return r.width > innerWidth * 0.62 && r.height > innerHeight * 0.4 &&
         r.left < x && r.right > x && r.top < y && r.bottom > y &&
         getComputedStyle(v).visibility !== 'hidden';
     }) || null;
+  }
+
+  // Con la barra "Rispondi a..." Instagram stringe il reel e taglia i pulsanti a destra: lo riporta a tutta larghezza
+  let reelLarghi = [], misuraReel = '';
+
+  function allargaReel() {
+    const ora = innerWidth + 'x' + innerHeight;
+    if (ora !== misuraReel || (reelLarghi.length && !reelLarghi.some((x) => x.v.isConnected))) {
+      reelLarghi.forEach((x) => x.prima.reverse().forEach(([el, st]) => { if (st === null) el.removeAttribute('style'); else el.setAttribute('style', st); }));
+      reelLarghi = [];
+      misuraReel = ora;
+    }
+    const v = innerWidth < innerHeight ? reelAperto() : null;
+    if (!v || reelLarghi.some((x) => x.v === v && v.offsetWidth > innerWidth * 0.97)) return;
+    const quota = v.offsetWidth / innerWidth;
+    if (quota < 0.78 || quota > 0.97 || v.offsetHeight < innerHeight * 0.6) return;
+    const catena = [];
+    for (let p = v; p && p !== document.body && p.offsetWidth < innerWidth * 0.97; p = p.parentElement) catena.push([p, p.offsetHeight]);
+    const prima = catena.map(([p]) => [p, p.getAttribute('style')]);
+    const metti = (el, k, val) => el.style.setProperty(k, val, 'important');
+    catena.forEach(([p, h]) => {
+      metti(p, 'width', innerWidth + 'px');
+      metti(p, 'min-width', '0');
+      metti(p, 'max-width', 'none');
+      metti(p, 'height', h + 'px');
+      metti(p, 'aspect-ratio', 'auto');
+      metti(p, 'flex-shrink', '0');
+    });
+    metti(v, 'object-fit', 'cover');
+    const cima = catena[catena.length - 1][0];
+    const storto = cima.getBoundingClientRect().left;
+    if (Math.abs(storto) > 1) metti(cima, 'translate', `${-storto}px 0px`);
+    reelLarghi = reelLarghi.filter((x) => x.v !== v && x.v.isConnected);
+    reelLarghi.push({ v, prima });
   }
 
   function contenitore(el) {
@@ -372,6 +406,7 @@
   }
 
   setInterval(() => {
+    if (document.body && !location.pathname.startsWith('/stories')) allargaReel();
     const v = libero ? null : reelAperto();
     if (!v && fermo) {
       fermo.style.removeProperty('overflow-y');
