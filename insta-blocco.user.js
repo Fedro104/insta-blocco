@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      2.3
+// @version      2.4
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -834,7 +834,7 @@
   // il video e, se viene rifiutato, si riprova al tocco successivo.
   let silenzio = false, ultimoTocco = 0, fermoFino = 0;
   const tentativi = new WeakMap();
-  const AUDIO_SI = /^(disattiva (l.)?audio|mute\b)|audio (è )?attiv(o|ato)|is playing|audio on/i;
+  const AUDIO_SI = /^(disattiva (l.)?(audio|suono)|mute\b)|(audio|suono) (è )?attiv(o|ato)|is playing|audio on|sound on/i;
 
   function videoAudio() {
     if (utenteStoria(location.pathname)) {
@@ -851,26 +851,74 @@
   function pulsanteAudio() {
     const e = [...document.querySelectorAll('[aria-label], svg title')].find((t) => {
       const n = nomeAudio(t);
-      if (n.length > 60 || !/\b(audio|volume|mute|unmute|muted|silenzi\w*)\b/i.test(n) || /original|brano|messagg|registra|vocale|chiamata/i.test(n) || t.closest('a, .ib-copia')) return false;
+      if (n.length > 60 || !/\b(audio|volume|mute|unmute|muted|silenzi\w*|suon[oi]|sonoro|sound)\b/i.test(n) || /original|brano|messagg|registra|vocale|chiamata/i.test(n) || t.closest('a, .ib-copia')) return false;
       const b = (t.closest('button, [role="button"]') || t.parentElement).getBoundingClientRect();
       return b.width > 0 && b.width < 90 && b.top >= 0 && b.bottom <= innerHeight && b.left >= 0 && b.right <= innerWidth + 2;
     });
-    return e ? { nome: nomeAudio(e), el: e.closest('button, [role="button"]') || e.parentElement } : null;
+    if (e) return { nome: nomeAudio(e), el: e.closest('button, [role="button"]') || e.parentElement };
+    if (utenteStoria(location.pathname) || !reelAperto()) return null;
+    // reel aperto dalla chat: l'unico pulsante con icona in alto a destra e l'audio, anche senza nome
+    const soli = [...document.querySelectorAll('button, [role="button"]')].filter((x) => {
+      const b = x.getBoundingClientRect();
+      if (b.width < 20 || b.width > 70 || b.height < 20 || b.height > 70 || b.left < innerWidth * 0.75 || b.top < 0 || b.bottom > innerHeight * 0.22) return false;
+      const n = [x, ...x.querySelectorAll('[aria-label], title')].map((t) => t.getAttribute('aria-label') || (t.tagName === 'title' ? t.textContent : '')).join(' ');
+      return x.querySelector('svg') && !x.closest('a, .ib-carta, .ib-copia') && !x.querySelector('button, [role="button"]') &&
+        !/chiudi|close|altr|opzion|more|menu|pausa|pause|riproduci|play|info|condividi|share|invia|send|segui|follow/i.test(n);
+    });
+    return soli.length === 1 ? { nome: '', el: soli[0] } : null;
   }
 
-  // allinea anche l'icona di Instagram, cosi l'audio resta acceso per i video dopo
+  // Fa accendere l'audio a Instagram stesso: cosi l'icona e giusta e vale anche per i video dopo.
+  // Il video e gia sbloccato dal tocco, quindi puo tornare muto per un istante senza fermarsi.
+  let allineo = false;
+  const disegno = (b) => (b ? b.nome + [...b.el.querySelectorAll('path, line, polygon, polyline')].map((x) => x.getAttribute('d') || x.getAttribute('points') || x.getAttribute('x1')).join() : '');
+
   function allineaIcona(v) {
     const b = pulsanteAudio();
-    if (!b || AUDIO_SI.test(b.nome)) return;
-    premi(b.el);
-    setTimeout(() => {
-      if (v.isConnected && v.muted && !silenzio) { premi(b.el); setTimeout(() => { if (v.isConnected && !silenzio) v.muted = false; }, 60); }
-    }, 80);
+    if (allineo || silenzio || !v.isConnected || (b && AUDIO_SI.test(b.nome))) return;
+    if (!b) { segnalaAudio('pulsante non trovato'); return; }
+    allineo = true;
+    const prima = disegno(b);
+    const finito = (ok) => {
+      if (v.isConnected && v.muted && !silenzio) v.muted = false;
+      allineo = false;
+      if (!ok) segnalaAudio(`icona ferma: ${b.nome || 'senza nome'}`);
+    };
+    const prova = (volta) => {
+      const ora = pulsanteAudio();
+      if (!v.isConnected || !ora || silenzio) { finito(true); return; }
+      v.muted = true;
+      premi(ora.el);
+      let n = 0;
+      const attesa = setInterval(() => {
+        n += 1;
+        const cambiata = disegno(pulsanteAudio()) !== prima;
+        if (!cambiata && n < 10) return;
+        clearInterval(attesa);
+        if (cambiata) setTimeout(() => finito(true), 60);
+        else if (volta < 2) { v.muted = false; prova(volta + 1); } else finito(false);
+      }, 30);
+    };
+    prova(1);
+  }
+
+  // una volta sola: dice cosa non ha riconosciuto, per poterlo correggere
+  function segnalaAudio(testo) {
+    if (!reelAperto() && !utenteStoria(location.pathname)) return;
+    try {
+      if (localStorage.getItem('ib_audio')) return;
+      localStorage.setItem('ib_audio', '1');
+    } catch (e) { return; }
+    const nomi = [...document.querySelectorAll('button, [role="button"]')].filter((x) => {
+      const b = x.getBoundingClientRect();
+      return b.width > 0 && b.width < 90 && b.left > innerWidth * 0.55 && b.top >= 0 && b.bottom < innerHeight * 0.25;
+    }).map((x) => x.getAttribute('aria-label') || (x.querySelector('[aria-label]') || x).getAttribute('aria-label') || '?');
+    messaggio(`Audio: ${testo} [${nomi.join(', ')}]`);
   }
 
   function accendi(nelTocco) {
     const v = silenzio || Date.now() < fermoFino ? null : videoAudio();
-    if (!v || !v.muted) return;
+    if (!v || !v.muted || allineo) return;
     if (nelTocco) { // dentro il gesto e sempre permesso
       v.muted = false;
       setTimeout(() => { if (v.isConnected && !v.muted) allineaIcona(v); }, 150);
