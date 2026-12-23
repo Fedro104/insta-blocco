@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      1.9
+// @version      2.0
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -740,6 +740,93 @@
   }, { capture: true, passive: true });
   addEventListener('touchcancel', lasciaPressione, true);
 
+  // ---- Note: tocca foto o nome per aprire il profilo ----
+  // Il foglio della nota non dice il nome utente: lo ricava da cio che la pagina ha gia mostrato.
+  const perFoto = new Map(), perNome = new Map();
+  const ANONIMO = '44884218_345707102882519';
+  const UTENTE = /^[\w.]{1,30}$/;
+  const fileFoto = (u) => ((u || '').split('?')[0].match(/([^/]+)\.(jpe?g|png|webp|heic)$/i) || [])[1] || '';
+  const pulito = (t) => (t || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+
+  function segna(mappa, chiave, utente) {
+    if (!chiave || !UTENTE.test(utente || '')) return;
+    if (!mappa.has(chiave)) mappa.set(chiave, utente);
+    else if (mappa.get(chiave) !== utente) mappa.set(chiave, null); // due persone: non indovinare
+  }
+
+  function impara(utente, foto, nome) {
+    const f = fileFoto(foto);
+    if (!f.startsWith(ANONIMO)) segna(perFoto, f, utente);
+    segna(perNome, pulito(nome), utente);
+  }
+
+  const utenteDaAlt = (alt) => {
+    const m = (alt || '').match(/(?:profilo di|picture of|photo of)\s+@?([\w.]+)\s*$/i) || (alt || '').match(/^([\w.]+)['\u2019]s profile/i);
+    return m ? m[1] : null;
+  };
+
+  function utenteDaLink(a) {
+    const m = a && (a.getAttribute('href') || '').match(/^\/([\w.]+)\/?$/);
+    return m && !/^(direct|explore|reels|reel|stories|accounts|create|p|about|legal)$/.test(m[1]) ? m[1] : null;
+  }
+
+  function imparaImmagini() {
+    document.querySelectorAll('img:not([data-ib-visto])').forEach((m) => {
+      const src = sorgente(m);
+      if (!src || m.closest('.ib-copia')) return;
+      m.setAttribute('data-ib-visto', '');
+      if (m.offsetWidth > 160) return; // solo foto profilo, non i post
+      impara(utenteDaAlt(m.alt) || utenteDaLink(m.closest('a')), src);
+    });
+  }
+
+  function imparaDati() {
+    const visita = (o, n) => {
+      if (!o || typeof o !== 'object' || n > 60) return;
+      if (typeof o.username === 'string') impara(o.username, o.profile_pic_url, o.full_name);
+      Object.keys(o).forEach((k) => visita(o[k], n + 1));
+    };
+    document.querySelectorAll('script[type="application/json"]:not([data-ib-visto])').forEach((x) => {
+      x.setAttribute('data-ib-visto', '');
+      if (!x.textContent.includes('"username"')) return;
+      try { visita(JSON.parse(x.textContent), 0); } catch (e) { /* non e JSON valido */ }
+    });
+  }
+
+  function messaggio(testo) {
+    const m = crea('div', testo, 'position:fixed;left:16px;right:16px;top:16px;z-index:2147483647;text-align:center;overflow-wrap:anywhere');
+    m.className = 'ib-carta';
+    document.body.append(m);
+    setTimeout(() => m.remove(), 6000);
+  }
+
+  addEventListener('click', (e) => {
+    if (!e.isTrusted || !location.pathname.startsWith('/direct') || !e.target.closest || e.target.closest('a[href], textarea, input, [role="textbox"]')) return;
+    const NOTA = /^(.*?)\s*(ha condiviso un|shared a)/i;
+    let foglio = null;
+    for (let p = e.target; p && p !== document.body; p = p.parentElement) {
+      if (p.offsetHeight > innerHeight * 0.75) break;
+      if (NOTA.test(pulito(p.textContent)) && p.querySelector('textarea, input, [role="textbox"], [contenteditable="true"]')) { foglio = p; break; }
+    }
+    if (!foglio) return;
+    const dentro = (el) => {
+      const b = el.getBoundingClientRect();
+      return e.clientX >= b.left && e.clientX <= b.right && e.clientY >= b.top && e.clientY <= b.bottom;
+    };
+    const foto = [...foglio.querySelectorAll('img')].find((m) => m.offsetWidth >= 36 && m.offsetWidth <= 130);
+    const riga = [...foglio.querySelectorAll('*')].filter((x) => x.offsetHeight && x.offsetHeight < 60 && NOTA.test(pulito(x.textContent))).pop();
+    if (!(foto && dentro(foto)) && !(riga && dentro(riga))) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    imparaDati();
+    imparaImmagini();
+    const nome = riga ? pulito(riga.textContent).match(NOTA)[1].trim() : '';
+    const utente = [...foglio.querySelectorAll('a[href]')].map(utenteDaLink).find(Boolean) ||
+      (foto && (utenteDaAlt(foto.alt) || perFoto.get(fileFoto(sorgente(foto))))) || perNome.get(nome);
+    if (utente) location.assign(`/${utente}/`);
+    else messaggio(`Non trovo il nome utente di ${nome || 'questa persona'}. [${foto ? foto.alt || 'senza testo' : 'senza foto'}]`);
+  }, true);
+
   // ---- Chat: trascina un messaggio a destra per rispondere, come nell'app ----
   const SOGLIA = 56;
   let trascino = null;
@@ -882,7 +969,7 @@
   }).observe(document, { childList: true, subtree: true });
 
   togliMeta();
-  setInterval(() => { if (document.body && !editor(location.pathname)) { togliUsaApp(); togliPopup(); vestiBarra(); } }, 700);
+  setInterval(() => { if (document.body && !editor(location.pathname)) { togliUsaApp(); togliPopup(); vestiBarra(); imparaDati(); imparaImmagini(); } }, 700);
   setInterval(() => { if (document.body) allargaStoria(); }, 200);
 
   avvia();
