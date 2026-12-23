@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      2.1
+// @version      2.2
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -364,39 +364,92 @@
     }) || null;
   }
 
-  // Con la barra "Rispondi a..." Instagram stringe il reel e taglia i pulsanti a destra: lo riporta a tutta larghezza
-  let reelLarghi = [], misuraReel = '';
+  // Con la barra "Rispondi a..." Instagram taglia o copre una fascia a destra del reel, pulsanti compresi
+  let reelLarghi = [], misuraReel = '', videoReel = null, proveReel = 0;
+  const metti = (el, k, val) => el.style.setProperty(k, val, 'important');
+
+  function ripristinaReel() {
+    reelLarghi.reverse().forEach(([el, st]) => { if (st === null) el.removeAttribute('style'); else el.setAttribute('style', st); });
+    reelLarghi = [];
+  }
+
+  const stretto = (el) => {
+    const b = el.getBoundingClientRect();
+    return b.width > innerWidth * 0.78 && b.width < innerWidth * 0.985 && b.height > innerHeight * 0.6;
+  };
+
+  // rettangoli scuri e vuoti appoggiati sul bordo destro del reel
+  function fasce(v) {
+    const rv = v.getBoundingClientRect();
+    return [...document.body.querySelectorAll('div, span, section')].filter((e) => {
+      if (e.contains(v) || e.closest('.ib-copia, .ib-carta')) return false;
+      const b = e.getBoundingClientRect();
+      if (b.width < 6 || b.width > innerWidth * 0.3 || b.right < innerWidth - 3 || b.height < rv.height * 0.6) return false;
+      const c = (getComputedStyle(e).backgroundColor.match(/[\d.]+/g) || []).map(Number);
+      const scuro = c.length >= 3 && c[0] + c[1] + c[2] < 90 && (c[3] === undefined || c[3] > 0.8);
+      return scuro && !e.textContent.trim() && !e.querySelector('svg, img, button, video, [role="button"]');
+    });
+  }
 
   function allargaReel() {
-    const ora = innerWidth + 'x' + innerHeight;
-    if (ora !== misuraReel || (reelLarghi.length && !reelLarghi.some((x) => x.v.isConnected))) {
-      reelLarghi.forEach((x) => x.prima.reverse().forEach(([el, st]) => { if (st === null) el.removeAttribute('style'); else el.setAttribute('style', st); }));
-      reelLarghi = [];
-      misuraReel = ora;
-    }
     const v = innerWidth < innerHeight ? reelAperto() : null;
-    if (!v || reelLarghi.some((x) => x.v === v && v.offsetWidth > innerWidth * 0.97)) return;
-    const quota = v.offsetWidth / innerWidth;
-    if (quota < 0.78 || quota > 0.97 || v.offsetHeight < innerHeight * 0.6) return;
+    const ora = innerWidth + 'x' + innerHeight;
+    if (ora !== misuraReel || (videoReel && !videoReel.isConnected)) {
+      ripristinaReel();
+      misuraReel = ora;
+      videoReel = null;
+    }
+    if (!v) return;
+    if (v !== videoReel) { videoReel = v; proveReel = 0; }
+    if (proveReel > 6) return;
     const catena = [];
-    for (let p = v; p && p !== document.body && p.offsetWidth < innerWidth * 0.97; p = p.parentElement) catena.push([p, p.offsetHeight]);
-    const prima = catena.map(([p]) => [p, p.getAttribute('style')]);
-    const metti = (el, k, val) => el.style.setProperty(k, val, 'important');
+    for (let p = v; p && p !== document.body; p = p.parentElement) if (stretto(p)) catena.push([p, p.offsetHeight]);
+    const coperture = fasce(v);
+    if (!catena.length && !coperture.length) return;
+    proveReel += 1;
+    const salva = (el) => reelLarghi.push([el, el.getAttribute('style')]);
+    coperture.forEach((e) => { salva(e); metti(e, 'visibility', 'hidden'); });
     catena.forEach(([p, h]) => {
+      salva(p);
       metti(p, 'width', innerWidth + 'px');
       metti(p, 'min-width', '0');
       metti(p, 'max-width', 'none');
       metti(p, 'height', h + 'px');
       metti(p, 'aspect-ratio', 'auto');
       metti(p, 'flex-shrink', '0');
+      metti(p, 'clip-path', 'none');
     });
-    metti(v, 'object-fit', 'cover');
-    const cima = catena[catena.length - 1][0];
-    const storto = cima.getBoundingClientRect().left;
-    if (Math.abs(storto) > 1) metti(cima, 'translate', `${-storto}px 0px`);
-    reelLarghi = reelLarghi.filter((x) => x.v !== v && x.v.isConnected);
-    reelLarghi.push({ v, prima });
+    if (catena.length) {
+      if (!catena.some(([p]) => p === v)) salva(v);
+      metti(v, 'object-fit', 'cover');
+      const cima = catena[catena.length - 1][0];
+      const storto = cima.getBoundingClientRect().left;
+      if (Math.abs(storto) > 1) metti(cima, 'translate', `${-storto}px 0px`);
+      const b = v.getBoundingClientRect();
+      if (b.width > innerWidth + 2 || Math.abs(b.left) > 2) { // il video era gia largo: rimettilo in pari
+        metti(v, 'width', innerWidth + 'px');
+        const s2 = v.getBoundingClientRect().left;
+        if (Math.abs(s2) > 1) metti(v, 'translate', `${-s2}px 0px`);
+      }
+    }
   }
+
+  // Se la fascia resta, toccandola dice da cosa e fatta
+  addEventListener('click', (e) => {
+    if (!e.isTrusted || e.clientX < innerWidth * 0.9) return;
+    const v = reelAperto();
+    if (!v || e.clientY > innerHeight * 0.85 || e.target === v || e.target.closest('button, a, [role="button"]')) return;
+    const da = (el) => {
+      const b = el.getBoundingClientRect(), c = getComputedStyle(el);
+      return `${el.tagName[0]}${Math.round(b.left)}+${Math.round(b.width)}x${Math.round(b.height)}${c.overflowX[0]}${c.clipPath === 'none' ? '' : 'c'}`;
+    };
+    const su = [];
+    for (let p = v; p && p !== document.body && su.length < 12; p = p.parentElement) su.push(da(p));
+    let taglia = false;
+    for (let p = v.parentElement; p && p !== document.body; p = p.parentElement) if (p.getBoundingClientRect().right < innerWidth - 4) taglia = true;
+    if (!taglia && v.getBoundingClientRect().right > innerWidth - 4 && e.target.contains(v)) return;
+    messaggio(`tocco ${da(e.target)} ${getComputedStyle(e.target).backgroundColor} | ${su.join(' ')}`);
+  }, true);
 
   function contenitore(el) {
     for (; el && el !== document.body; el = el.parentElement) {
