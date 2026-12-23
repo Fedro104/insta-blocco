@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      2.4
+// @version      2.5
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -834,7 +834,9 @@
   // il video e, se viene rifiutato, si riprova al tocco successivo.
   let silenzio = false, ultimoTocco = 0, fermoFino = 0;
   const tentativi = new WeakMap();
-  const AUDIO_SI = /^(disattiva (l.)?(audio|suono)|mute\b)|(audio|suono) (è )?attiv(o|ato)|is playing|audio on|sound on/i;
+  const AUDIO_SI = /^(disattiva (l.)?audio$|mute$)|audio (è )?(attiv|in riproduzione)|audio is (on|playing)/i;
+  // solo nomi certi del pulsante volume: "Clip audio" e il microfono della chat e non va mai premuto
+  const AUDIO_NOME = /^((l.)?audio (è )?((dis)?attiv(o|ato)|in riproduzione|muto)|(attiva|disattiva|riattiva)( ?(\/|o|e) ?disattiva)? (l.)?audio|(toggle|turn (on|off)) audio|audio is (muted|on|off|playing)|(un)?mute( audio| video)?)$/i;
 
   function videoAudio() {
     if (utenteStoria(location.pathname)) {
@@ -849,23 +851,17 @@
   const nomeAudio = (e) => (e.getAttribute('aria-label') || e.textContent || '').trim();
 
   function pulsanteAudio() {
-    const e = [...document.querySelectorAll('[aria-label], svg title')].find((t) => {
-      const n = nomeAudio(t);
-      if (n.length > 60 || !/\b(audio|volume|mute|unmute|muted|silenzi\w*|suon[oi]|sonoro|sound)\b/i.test(n) || /original|brano|messagg|registra|vocale|chiamata/i.test(n) || t.closest('a, .ib-copia')) return false;
-      const b = (t.closest('button, [role="button"]') || t.parentElement).getBoundingClientRect();
-      return b.width > 0 && b.width < 90 && b.top >= 0 && b.bottom <= innerHeight && b.left >= 0 && b.right <= innerWidth + 2;
-    });
-    if (e) return { nome: nomeAudio(e), el: e.closest('button, [role="button"]') || e.parentElement };
-    if (utenteStoria(location.pathname) || !reelAperto()) return null;
-    // reel aperto dalla chat: l'unico pulsante con icona in alto a destra e l'audio, anche senza nome
-    const soli = [...document.querySelectorAll('button, [role="button"]')].filter((x) => {
-      const b = x.getBoundingClientRect();
-      if (b.width < 20 || b.width > 70 || b.height < 20 || b.height > 70 || b.left < innerWidth * 0.75 || b.top < 0 || b.bottom > innerHeight * 0.22) return false;
-      const n = [x, ...x.querySelectorAll('[aria-label], title')].map((t) => t.getAttribute('aria-label') || (t.tagName === 'title' ? t.textContent : '')).join(' ');
-      return x.querySelector('svg') && !x.closest('a, .ib-carta, .ib-copia') && !x.querySelector('button, [role="button"]') &&
-        !/chiudi|close|altr|opzion|more|menu|pausa|pause|riproduci|play|info|condividi|share|invia|send|segui|follow/i.test(n);
-    });
-    return soli.length === 1 ? { nome: '', el: soli[0] } : null;
+    for (const t of document.querySelectorAll('[aria-label], svg title')) {
+      const nome = nomeAudio(t);
+      if (!AUDIO_NOME.test(nome) || t.closest('a, .ib-copia')) continue;
+      const el = t.closest('button, [role="button"]') || t.parentElement;
+      const b = el.getBoundingClientRect();
+      if (!b.width || b.width > 90 || b.top < 0 || b.bottom > innerHeight || b.left < 0 || b.right > innerWidth + 2) continue;
+      // deve essere davvero in primo piano, non nella pagina coperta dal reel
+      const sopra = document.elementsFromPoint(b.left + b.width / 2, b.top + b.height / 2).find((x) => !x.closest('.ib-carta'));
+      if (sopra && (el.contains(sopra) || sopra.contains(el) && sopra.offsetWidth < 90)) return { nome, el };
+    }
+    return null;
   }
 
   // Fa accendere l'audio a Instagram stesso: cosi l'icona e giusta e vale anche per i video dopo.
@@ -906,8 +902,8 @@
   function segnalaAudio(testo) {
     if (!reelAperto() && !utenteStoria(location.pathname)) return;
     try {
-      if (localStorage.getItem('ib_audio')) return;
-      localStorage.setItem('ib_audio', '1');
+      if (localStorage.getItem('ib_audio2')) return;
+      localStorage.setItem('ib_audio2', '1');
     } catch (e) { return; }
     const nomi = [...document.querySelectorAll('button, [role="button"]')].filter((x) => {
       const b = x.getBoundingClientRect();
