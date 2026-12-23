@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      2.2
+// @version      2.3
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -357,6 +357,7 @@
     if (location.pathname.startsWith('/stories')) return null;
     const x = innerWidth / 2, y = innerHeight / 2;
     return [...document.querySelectorAll('video')].find((v) => {
+      if (inHome() && v.closest('article')) return false; // i video del feed non sono reel aperti
       const r = v.getBoundingClientRect();
       return r.width > innerWidth * 0.62 && r.height > innerHeight * 0.4 &&
         r.left < x && r.right > x && r.top < y && r.bottom > y &&
@@ -827,6 +828,84 @@
     if (pressione && Math.hypot(e.touches[0].clientX - x0, e.touches[0].clientY - y0) > 10) lasciaPressione();
   }, { capture: true, passive: true });
   addEventListener('touchcancel', lasciaPressione, true);
+
+  // ---- Audio: reel e storie partono con il volume ----
+  // iPhone accetta l'audio solo vicino a un tocco: si prova subito dopo quello che apre
+  // il video e, se viene rifiutato, si riprova al tocco successivo.
+  let silenzio = false, ultimoTocco = 0, fermoFino = 0;
+  const tentativi = new WeakMap();
+  const AUDIO_SI = /^(disattiva (l.)?audio|mute\b)|audio (è )?attiv(o|ato)|is playing|audio on/i;
+
+  function videoAudio() {
+    if (utenteStoria(location.pathname)) {
+      return [...document.querySelectorAll('video')].find((v) => {
+        const b = v.getBoundingClientRect();
+        return !v.closest('.ib-copia') && b.height > innerHeight * 0.4 && b.left < innerWidth / 2 && b.right > innerWidth / 2;
+      }) || null;
+    }
+    return editor(location.pathname) ? null : reelAperto();
+  }
+
+  const nomeAudio = (e) => (e.getAttribute('aria-label') || e.textContent || '').trim();
+
+  function pulsanteAudio() {
+    const e = [...document.querySelectorAll('[aria-label], svg title')].find((t) => {
+      const n = nomeAudio(t);
+      if (n.length > 60 || !/\b(audio|volume|mute|unmute|muted|silenzi\w*)\b/i.test(n) || /original|brano|messagg|registra|vocale|chiamata/i.test(n) || t.closest('a, .ib-copia')) return false;
+      const b = (t.closest('button, [role="button"]') || t.parentElement).getBoundingClientRect();
+      return b.width > 0 && b.width < 90 && b.top >= 0 && b.bottom <= innerHeight && b.left >= 0 && b.right <= innerWidth + 2;
+    });
+    return e ? { nome: nomeAudio(e), el: e.closest('button, [role="button"]') || e.parentElement } : null;
+  }
+
+  // allinea anche l'icona di Instagram, cosi l'audio resta acceso per i video dopo
+  function allineaIcona(v) {
+    const b = pulsanteAudio();
+    if (!b || AUDIO_SI.test(b.nome)) return;
+    premi(b.el);
+    setTimeout(() => {
+      if (v.isConnected && v.muted && !silenzio) { premi(b.el); setTimeout(() => { if (v.isConnected && !silenzio) v.muted = false; }, 60); }
+    }, 80);
+  }
+
+  function accendi(nelTocco) {
+    const v = silenzio || Date.now() < fermoFino ? null : videoAudio();
+    if (!v || !v.muted) return;
+    if (nelTocco) { // dentro il gesto e sempre permesso
+      v.muted = false;
+      setTimeout(() => { if (v.isConnected && !v.muted) allineaIcona(v); }, 150);
+      return;
+    }
+    const n = tentativi.get(v) || 0;
+    if (n >= 2 || v.paused || v.readyState < 2) return;
+    tentativi.set(v, n + 1);
+    v.muted = false;
+    setTimeout(() => {
+      if (!v.isConnected) return;
+      if (v.paused && Date.now() - ultimoTocco > 130) { // rifiutato: riparte muto, si riprova al prossimo tocco
+        v.muted = true;
+        const p = v.play();
+        if (p) p.catch(() => {});
+      } else if (!v.muted && !v.paused) allineaIcona(v);
+    }, 130);
+  }
+
+  function dopoTocco(e) {
+    if (!e.isTrusted) return;
+    ultimoTocco = Date.now();
+    const b = pulsanteAudio();
+    if (b && b.el.contains(e.target)) { // lo hai toccato tu: vale la tua scelta fino al prossimo caricamento
+      fermoFino = Date.now() + 700;
+      const v = videoAudio();
+      if (v && e.type === 'click') setTimeout(() => { silenzio = v.muted; }, 150);
+      return;
+    }
+    if (e.type === 'touchend') accendi(true);
+    for (let ms = 100; ms <= 1000; ms += 150) setTimeout(() => accendi(false), ms); // entro 1 s il tocco vale ancora
+  }
+  addEventListener('touchend', dopoTocco, { capture: true, passive: true });
+  addEventListener('click', dopoTocco, true);
+  setInterval(() => { if (document.body && Date.now() - ultimoTocco > 1100) accendi(false); }, 250);
 
   // ---- Note: tocca foto o nome per aprire il profilo ----
   // Il foglio della nota non dice il nome utente: lo ricava da cio che la pagina ha gia mostrato.
