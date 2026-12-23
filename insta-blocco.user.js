@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta blocco
 // @description  Blocca feed e reel finché ci sono task iniziati e non spuntati
-// @version      2.5
+// @version      2.6
 // @updateURL    https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @downloadURL  https://raw.githubusercontent.com/Fedro104/insta-blocco/main/insta-blocco.user.js
 // @match        https://www.instagram.com/*
@@ -764,8 +764,9 @@
     if (!b) return;
     barra = b;
     const dentro = c.contains(b);
-    const su = Math.max(0, b.getBoundingClientRect().bottom - innerHeight) / (dentro ? scala : 1);
-    const stili = { transform: `translateY(${-su}px)`, 'z-index': '999', filter: 'drop-shadow(0 0 3px rgba(0,0,0,.7))' };
+    const su = Math.max(0, b.getBoundingClientRect().bottom - innerHeight + 10) / (dentro ? scala : 1);
+    const stili = { transform: `translateY(${-su}px)`, 'z-index': '999',
+      'background-image': 'linear-gradient(transparent, rgba(0,0,0,.6) 45%)', 'box-shadow': '0 14px 0 rgba(0,0,0,.6)' };
     if (getComputedStyle(b).position === 'static') stili.position = 'relative';
     ritocca(b, stili);
     // sfondo nero della barra: trasparente, cosi si vede la foto dietro
@@ -872,7 +873,7 @@
   function allineaIcona(v) {
     const b = pulsanteAudio();
     if (allineo || silenzio || !v.isConnected || (b && AUDIO_SI.test(b.nome))) return;
-    if (!b) { segnalaAudio('pulsante non trovato'); return; }
+    if (!b) { if (!utenteStoria(location.pathname)) segnalaAudio('pulsante non trovato'); return; } // storie senza audio: niente da accendere
     allineo = true;
     const prima = disegno(b);
     const finito = (ok) => {
